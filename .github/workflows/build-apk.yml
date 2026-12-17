@@ -1,0 +1,121 @@
+name: Build Debug APK
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Locate or extract Leonida3D project
+        id: locate
+        run: |
+          set -e
+          FOUND_DIR=""
+          if [ -f "Leonida3D_TS_Rapier.zip" ]; then
+            echo "Found Leonida3D_TS_Rapier.zip — extracting..."
+            rm -rf /tmp/leonida_src
+            mkdir -p /tmp/leonida_src
+            unzip -q Leonida3D_TS_Rapier.zip -d /tmp/leonida_src
+            PKG=$(find /tmp/leonida_src -maxdepth 4 -name "package.json" -not -path "*/node_modules/*" | head -n 1)
+            if [ -n "$PKG" ]; then
+              FOUND_DIR=$(dirname "$PKG")
+            fi
+          else
+            PKG=$(find . -maxdepth 3 -name "package.json" -not -path "*/node_modules/*" | head -n 1)
+            if [ -n "$PKG" ]; then
+              FOUND_DIR=$(realpath "$(dirname "$PKG")")
+            fi
+          fi
+
+          if [ -z "$FOUND_DIR" ]; then
+            echo "No Leonida3D_TS_Rapier.zip or package.json found yet. Upload Leonida3D_TS_Rapier.zip to trigger the build."
+            echo "found=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "PROJ_DIR=$FOUND_DIR" >> "$GITHUB_ENV"
+            echo "found=true" >> "$GITHUB_OUTPUT"
+            echo "Project root: $FOUND_DIR"
+          fi
+
+      - name: Set up Node.js 20
+        if: steps.locate.outputs.found == 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Set up Java 17
+        if: steps.locate.outputs.found == 'true'
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Install dependencies and build web bundle
+        if: steps.locate.outputs.found == 'true'
+        working-directory: ${{ env.PROJ_DIR }}
+        run: |
+          npm install
+          npm run build
+
+      - name: Ensure Android platform and sync Capacitor
+        if: steps.locate.outputs.found == 'true'
+        working-directory: ${{ env.PROJ_DIR }}
+        run: |
+          if [ ! -d "android" ]; then
+            npx cap add android
+          fi
+          npx cap sync android
+
+      - name: Set sensorLandscape orientation on MainActivity
+        if: steps.locate.outputs.found == 'true'
+        working-directory: ${{ env.PROJ_DIR }}
+        run: |
+          python3 - << 'EOF'
+          import re
+          from pathlib import Path
+          manifest = Path("android/app/src/main/AndroidManifest.xml")
+          text = manifest.read_text(encoding="utf-8")
+          pattern = r'(<activity[^>]*android:name="[^"]*MainActivity"[^>]*)(>)'
+          def repl(m):
+              tag = m.group(1)
+              if 'android:screenOrientation=' in tag:
+                  tag = re.sub(r'android:screenOrientation="[^"]*"', 'android:screenOrientation="sensorLandscape"', tag)
+              else:
+                  tag = tag + '\n            android:screenOrientation="sensorLandscape"'
+              return tag + m.group(2)
+          new_text, count = re.subn(pattern, repl, text, count=1)
+          if count:
+              manifest.write_text(new_text, encoding="utf-8")
+              print("Updated MainActivity screenOrientation to sensorLandscape.")
+          else:
+              print("Warning: MainActivity activity tag not matched in AndroidManifest.xml")
+          EOF
+
+      - name: Build Debug APK
+        if: steps.locate.outputs.found == 'true'
+        working-directory: ${{ env.PROJ_DIR }}
+        run: |
+          cd android
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon
+
+      - name: Collect APK
+        if: steps.locate.outputs.found == 'true'
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/apk_out"
+          find "${{ env.PROJ_DIR }}" -path "*/android/app/build/outputs/apk/debug/app-debug.apk" -exec cp {} "$GITHUB_WORKSPACE/apk_out/app-debug.apk" \;
+          ls -la "$GITHUB_WORKSPACE/apk_out"
+
+      - name: Upload Leonida3D-debug-apk artifact
+        if: steps.locate.outputs.found == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: Leonida3D-debug-apk
+          path: apk_out/app-debug.apk
+          if-no-files-found: error
